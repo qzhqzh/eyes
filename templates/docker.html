@@ -1,0 +1,177 @@
+{% extends "base.html" %}
+
+{% block title %}eyes — Docker 服务{% endblock %}
+
+{% block extra_css %}
+<link rel="stylesheet" href="{{ url_for('static', filename='docker-board.css') }}">
+{% endblock %}
+
+{% block content %}
+<div class="eyes-app-shell" id="docker-board-app" data-csrf-token="{{ csrf_token }}">
+    {% include "_sidebar.html" %}
+    <main class="eyes-app-main">
+        <div class="docker-page">
+            <header class="docker-header">
+                <div class="docker-header-copy">
+                    <h1 class="docker-title">Docker 服务</h1>
+                    <p class="docker-subtitle">查看本机全部 Docker 容器（含已停机），按自定义分组或 Compose 项目以卡片方式归类整理。仅管理 Eyes 分组与标记，不启停或清理容器。</p>
+                </div>
+                <div class="docker-header-actions">
+                    <button class="e-btn e-btn-primary" id="docker-create-group" type="button">+ 新建分组</button>
+                    <button class="e-btn e-btn-outline" id="docker-refresh" type="button">刷新快照</button>
+                </div>
+            </header>
+
+            <section class="docker-stats" id="docker-stats" aria-label="Docker 容器统计"></section>
+
+            <section class="docker-controls" aria-label="视图与筛选">
+                <div class="docker-view-switch" role="tablist" aria-label="分组视图模式">
+                    <button class="docker-view-btn" type="button" role="tab" id="docker-mode-custom" data-view-mode="custom" aria-selected="true">按自定义分组</button>
+                    <button class="docker-view-btn" type="button" role="tab" id="docker-mode-compose" data-view-mode="compose" aria-selected="false">按 Compose 项目</button>
+                </div>
+
+                <div class="docker-toolbar">
+                    <label class="docker-search-wrap">
+                        <span class="sr-only">搜索容器、镜像、项目、端口或备注</span>
+                        <input class="e-input" id="docker-search" type="search" placeholder="搜索容器名、镜像、Compose 项目、端口、标签或备注" autocomplete="off">
+                    </label>
+                    <label>
+                        <span class="sr-only">按运行状态筛选</span>
+                        <select class="e-select" id="docker-state-filter">
+                            <option value="">全部状态（含停机）</option>
+                            <option value="running">仅运行中</option>
+                            <option value="inactive">仅已停机 / 非运行</option>
+                            <option value="exited">仅已退出 (exited)</option>
+                            <option value="created">仅已创建 (created)</option>
+                            <option value="unhealthy">仅不健康</option>
+                        </select>
+                    </label>
+                    <label>
+                        <span class="sr-only">按分组筛选</span>
+                        <select class="e-select" id="docker-group-filter">
+                            <option value="">全部分组</option>
+                        </select>
+                    </label>
+                    <label>
+                        <span class="sr-only">按用途分类筛选</span>
+                        <select class="e-select" id="docker-category-filter">
+                            <option value="">全部分类</option>
+                        </select>
+                    </label>
+                    <label>
+                        <span class="sr-only">按保留要求筛选</span>
+                        <select class="e-select" id="docker-retention-filter">
+                            <option value="">全部保留要求</option>
+                        </select>
+                    </label>
+                    <button class="e-btn e-btn-outline" id="docker-clear-filters" type="button">清除筛选</button>
+                </div>
+
+                <div class="docker-status-bar">
+                    <p class="docker-message" id="docker-message" aria-live="polite">正在读取本机 Docker 容器快照…</p>
+                    <div class="docker-status-actions">
+                        <button class="e-btn e-btn-ghost e-btn-sm" id="docker-expand-all" type="button">展开全部</button>
+                        <button class="e-btn e-btn-ghost e-btn-sm" id="docker-collapse-all" type="button">收起全部</button>
+                    </div>
+                </div>
+            </section>
+
+            <section class="docker-batch-bar" id="docker-batch-bar" hidden aria-label="批量分组操作">
+                <div class="docker-batch-summary">
+                    <strong id="docker-batch-count">已选 0 个容器</strong>
+                    <button class="e-btn e-btn-ghost e-btn-sm" id="docker-batch-select-visible" type="button">全选当前可见</button>
+                    <button class="e-btn e-btn-ghost e-btn-sm" id="docker-batch-clear" type="button">取消选择</button>
+                </div>
+                <div class="docker-batch-actions">
+                    <label class="sr-only" for="docker-batch-group">目标分组</label>
+                    <select class="e-select" id="docker-batch-group"></select>
+                    <button class="e-btn e-btn-primary e-btn-sm" id="docker-batch-apply" type="button">批量归入</button>
+                </div>
+            </section>
+
+            <section class="docker-board" id="docker-board" aria-live="polite"></section>
+
+            <p class="docker-footnote">自定义分组、分类、标签与备注仅保存在 Eyes 数据库，不会修改 Docker 容器配置或触发清理。支持拖动卡片到分组区域快速整理。</p>
+        </div>
+    </main>
+
+    <dialog class="docker-dialog" id="docker-group-dialog" aria-labelledby="docker-group-dialog-title">
+        <h2 id="docker-group-dialog-title">新建 Docker 分组</h2>
+        <form class="docker-form" id="docker-group-form">
+            <label>
+                <span>分组名称</span>
+                <input class="e-input" name="name" required maxlength="60" placeholder="例如：核心基础设施、库存系统、实验测试" autocomplete="off">
+            </label>
+            <label>
+                <span>分组说明（可选）</span>
+                <textarea class="e-input" name="description" maxlength="300" rows="3" placeholder="写一句话说明这组 Docker 服务的用途或注意事项"></textarea>
+            </label>
+            <div class="docker-color-field">
+                <span class="docker-field-label">分组色标</span>
+                <div class="docker-color-options" id="docker-color-options" role="radiogroup" aria-label="分组色标"></div>
+            </div>
+            <label>
+                <span>排序值（0–10000，越小越靠前）</span>
+                <input class="e-input" name="sort_order" type="number" min="0" max="10000" step="1" value="100" required>
+            </label>
+            <p class="docker-form-error" id="docker-group-error" role="alert"></p>
+            <div class="docker-form-actions">
+                <button class="e-btn e-btn-outline" type="button" id="docker-group-cancel">取消</button>
+                <button class="e-btn e-btn-primary" type="submit" id="docker-group-save">保存分组</button>
+            </div>
+        </form>
+    </dialog>
+
+    <dialog class="docker-dialog" id="docker-delete-dialog" aria-labelledby="docker-delete-title">
+        <h2 id="docker-delete-title">删除分组</h2>
+        <p class="docker-dialog-copy" id="docker-delete-copy"></p>
+        <p class="docker-form-error" id="docker-delete-error" role="alert"></p>
+        <div class="docker-form-actions">
+            <button class="e-btn e-btn-outline" type="button" id="docker-delete-cancel">取消</button>
+            <button class="e-btn e-btn-danger" type="button" id="docker-delete-confirm">确认删除分组</button>
+        </div>
+    </dialog>
+
+    <dialog class="docker-dialog" id="docker-annotation-dialog" aria-labelledby="docker-annotation-title" aria-describedby="docker-annotation-help">
+        <h2 id="docker-annotation-title">编辑容器标记</h2>
+        <p class="docker-dialog-copy" id="docker-annotation-help"></p>
+        <form class="docker-form" id="docker-annotation-form">
+            <label id="docker-annotation-scope-wrap">
+                <span>应用范围</span>
+                <select class="e-select" name="scope">
+                    <option value="container">仅此容器（重建后不继承）</option>
+                    <option value="service">同一项目组件（重建后保留）</option>
+                    <option value="project">整个 Compose / Swarm 项目</option>
+                </select>
+            </label>
+            <label>
+                <span>用途分类</span>
+                <select class="e-select" name="category"></select>
+            </label>
+            <label>
+                <span>保留要求</span>
+                <select class="e-select" name="retention"></select>
+            </label>
+            <label>
+                <span>标签（逗号分隔，最多 20 个，每个 40 字）</span>
+                <input class="e-input" name="tags" maxlength="1000" autocomplete="off">
+            </label>
+            <label>
+                <span>备注</span>
+                <textarea class="e-input" name="notes" maxlength="1000" rows="4"></textarea>
+            </label>
+            <p class="docker-dialog-copy" id="docker-annotation-inheritance"></p>
+            <p class="docker-form-error" id="docker-annotation-error" role="alert"></p>
+            <div class="docker-form-actions">
+                <button class="e-btn e-btn-outline" type="button" id="docker-annotation-reset">恢复继承</button>
+                <button class="e-btn e-btn-outline" type="button" id="docker-annotation-cancel">取消</button>
+                <button class="e-btn e-btn-primary" type="submit" id="docker-annotation-save">保存标记</button>
+            </div>
+        </form>
+    </dialog>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='docker-board.js') }}"></script>
+{% endblock %}

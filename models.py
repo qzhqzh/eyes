@@ -90,6 +90,12 @@ def init_db():
     conn.commit()
     conn.close()
 
+    from container_metadata import init_container_metadata
+    from docker_groups import init_docker_groups
+
+    init_container_metadata()
+    init_docker_groups()
+
 
 def get_setting(key, default=None):
     """获取配置项"""

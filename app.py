@@ -30,6 +30,12 @@ from hub_node import refresh_local_hub_node
 from hub_api import hub_api
 from network_status import collect_wireguard_with_agent, mounted_filesystem_type
 from domain_status import collect_domain_status
+from container_inventory import ContainerInventoryCache
+from container_metadata import annotate_inventory, valid_targets, save_annotation, MetadataConflict
+from docker_groups import (
+    build_docker_board, create_docker_group, update_docker_group, delete_docker_group,
+    assign_docker_targets, GroupConflict, GroupNotFound,
+)
 from asset_client import (
     AssetProbeError,
     call_context7_pool,
@@ -91,6 +97,7 @@ try:
     refresh_local_hub_node()
 except Exception as exc:
     app.logger.warning("initial Hub runtime observation failed: %s", exc)
+container_inventory_cache = ContainerInventoryCache()
 app.register_blueprint(hub_api)
 
 # 配置目录
@@ -370,6 +377,26 @@ def login_required(f):
     return decorated_function
 
 
+def _csrf_token():
+    token = session.get("_csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["_csrf_token"] = token
+    return token
+
+
+def csrf_protected(f):
+    """Protect new browser mutation APIs without changing node/MCP protocols."""
+    @functools.wraps(f)
+    def decorated_function(*args, **kwargs):
+        expected = session.get("_csrf_token", "")
+        supplied = request.headers.get("X-CSRF-Token", "")
+        if not expected or not supplied or not supplied.isascii() or not hmac.compare_digest(expected, supplied):
+            return jsonify({"error": "invalid CSRF token"}), 403
+        return f(*args, **kwargs)
+    return decorated_function
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     """登录页面"""
@@ -420,6 +447,181 @@ def index():
 def domains():
     """Proxy domain inventory and reachability dashboard."""
     return render_template("domains.html", active_page="domains")
+
+
+@app.route("/api/container-projects/annotations", methods=["POST", "DELETE"])
+@login_required
+@csrf_protected
+def edit_container_annotation():
+    """Write display metadata only; no Docker mutation endpoint is exposed."""
+    if request.content_length is None or request.content_length > 16384:
+        return jsonify({"error": "请求内容过大或缺少长度"}), 413
+    body = request.get_json(silent=True)
+    expected = {"target_type", "target_key", "revision"}
+    if request.method == "POST":
+        expected.add("metadata")
+    if not isinstance(body, dict) or set(body) != expected:
+        return jsonify({"error": "无效的标记请求"}), 400
+    if request.method == "POST" and not isinstance(body["metadata"], dict):
+        return jsonify({"error": "无效的分类信息"}), 400
+    if not isinstance(body["target_type"], str) or not isinstance(body["target_key"], str):
+        return jsonify({"error": "无效的标记对象"}), 400
+    snapshot = container_inventory_cache.get()
+    meta = snapshot.get("meta", {})
+    if not meta.get("has_snapshot") or meta.get("partial") or meta.get("expired") or meta.get("error"):
+        return jsonify({"error": "请等待完整、可用的容器清单后再编辑"}), 503
+    if (body["target_type"], body["target_key"]) not in valid_targets(snapshot):
+        return jsonify({"error": "对象不在当前清单中，请刷新确认"}), 404
+    try:
+        save_annotation(body["target_type"], body["target_key"], body["revision"], body.get("metadata"))
+    except MetadataConflict as exc:
+        return jsonify({"error": str(exc)}), 409
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    response = jsonify(annotate_inventory(snapshot))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _docker_child_targets(snapshot, targets):
+    """Collect descendant targets so project/service group moves apply consistently."""
+    project_keys = {entry["target_key"] for entry in targets if entry["target_type"] == "project"}
+    service_keys = {entry["target_key"] for entry in targets if entry["target_type"] == "service"}
+    children = []
+    for project in snapshot.get("projects", []):
+        in_project = project["key"] in project_keys
+        for item in project["containers"]:
+            if in_project:
+                if item.get("service_key"):
+                    children.append(("service", item["service_key"]))
+                children.append(("container", item["identity"]))
+            elif item.get("service_key") in service_keys:
+                children.append(("container", item["identity"]))
+    return children
+
+
+@app.route("/docker")
+@login_required
+def docker_services():
+    """Standalone Docker services organizer with custom card groups."""
+    return render_template(
+        "docker.html",
+        active_page="docker",
+        csrf_token=_csrf_token(),
+    )
+
+
+@app.route("/api/docker/board", methods=["GET"])
+@login_required
+def docker_board():
+    """Read-only Hub-local Docker inventory overlaid with Eyes custom groups."""
+    response = jsonify(build_docker_board(container_inventory_cache.get()))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/docker/refresh", methods=["POST"])
+@login_required
+@csrf_protected
+def refresh_docker_board():
+    response = jsonify(build_docker_board(container_inventory_cache.get(force=True)))
+    response.headers["Cache-Control"] = "no-store"
+    return response, 202
+
+
+@app.route("/api/docker/groups", methods=["POST"])
+@login_required
+@csrf_protected
+def create_docker_group_api():
+    if request.content_length is None or request.content_length > 16384:
+        return jsonify({"error": "请求内容过大或缺少长度"}), 413
+    body = request.get_json(silent=True)
+    try:
+        group = create_docker_group(body)
+    except GroupConflict as exc:
+        return jsonify({"error": str(exc)}), 409
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    payload = build_docker_board(container_inventory_cache.get())
+    payload["group"] = group
+    response = jsonify(payload)
+    response.headers["Cache-Control"] = "no-store"
+    return response, 201
+
+
+@app.route("/api/docker/groups/<int:group_id>", methods=["PUT", "DELETE"])
+@login_required
+@csrf_protected
+def manage_docker_group_api(group_id):
+    if request.method == "PUT":
+        if request.content_length is None or request.content_length > 16384:
+            return jsonify({"error": "请求内容过大或缺少长度"}), 413
+        body = request.get_json(silent=True)
+        try:
+            group = update_docker_group(group_id, body)
+        except GroupNotFound as exc:
+            return jsonify({"error": str(exc)}), 404
+        except GroupConflict as exc:
+            return jsonify({"error": str(exc)}), 409
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        payload = build_docker_board(container_inventory_cache.get())
+        payload["group"] = group
+        response = jsonify(payload)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    try:
+        delete_docker_group(group_id)
+    except GroupNotFound as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    response = jsonify(build_docker_board(container_inventory_cache.get()))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.route("/api/docker/assignments", methods=["POST"])
+@login_required
+@csrf_protected
+def assign_docker_group_api():
+    """Assign containers, components, or Compose projects to an Eyes custom group."""
+    if request.content_length is None or request.content_length > 32768:
+        return jsonify({"error": "请求内容过大或缺少长度"}), 413
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or set(body) - {"targets", "group_id", "clear_children", "clear_mode"}:
+        return jsonify({"error": "无效的分组分配请求"}), 400
+    targets = body.get("targets")
+    group_id = body.get("group_id")
+    clear_children = body.get("clear_children", True)
+    clear_mode = body.get("clear_mode", False)
+    if type(clear_children) is not bool or type(clear_mode) is not bool:
+        return jsonify({"error": "无效的分组选项"}), 400
+    if not isinstance(targets, list) or not (1 <= len(targets) <= 200):
+        return jsonify({"error": "请选择 1–200 个容器或项目"}), 400
+    snapshot = container_inventory_cache.get()
+    meta = snapshot.get("meta", {})
+    if not meta.get("has_snapshot") or meta.get("partial") or meta.get("expired") or meta.get("error"):
+        return jsonify({"error": "请等待完整、可用的容器清单后再调整分组"}), 503
+    allowed = valid_targets(snapshot)
+    for entry in targets:
+        if not isinstance(entry, dict) or not all(
+            isinstance(entry.get(field), str) for field in ("target_type", "target_key")
+        ):
+            return jsonify({"error": "无效的分组对象标识"}), 400
+        if (entry["target_type"], entry["target_key"]) not in allowed:
+            return jsonify({"error": "存在不在当前清单中的对象，请刷新后重试"}), 404
+    children = _docker_child_targets(snapshot, targets) if clear_children else None
+    try:
+        assign_docker_targets(targets, group_id, child_targets=children, clear_mode=clear_mode)
+    except GroupNotFound as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    response = jsonify(build_docker_board(snapshot))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/api/domains", methods=["GET"])
